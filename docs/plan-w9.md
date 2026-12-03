@@ -14,7 +14,7 @@ Finding **không** làm job đỏ: lỗi cấu hình là kết quả để báo 
 
 ## Cài đặt (làm một lần)
 
-1. Thêm repo variable `AWS_CSPM_ROLE_ARN` = `arn:aws:iam::434481793703:role/project3-cspm-readonly`. Nếu thiếu, job Prowler sau apply sẽ đỏ dù apply vẫn thành công.
+1. Thêm repo variable `AWS_CSPM_ROLE_ARN` = `arn:aws:iam::697020387061:role/project3-cspm-readonly`. Nếu thiếu, job Prowler sau apply sẽ đỏ dù apply vẫn thành công.
 2. Merge PR rồi chạy **Actions → ci-terraform → Run workflow** trên `main`, gõ `apply`, để cập nhật trust của role CSPM. Job Prowler tự chạy ngay sau đó.
 
 ## Kịch bản demo drift
@@ -22,7 +22,7 @@ Finding **không** làm job đỏ: lỗi cấu hình là kết quả để báo 
 Mục tiêu: chứng minh Prowler bắt được thứ mà Checkov không thể thấy.
 
 1. Chạy Prowler lần đầu, lưu báo cáo "trước".
-2. Sửa tay ngoài Terraform: gỡ Public Access Block của bucket `project3-app-434481793703`.
+2. Sửa tay ngoài Terraform: gỡ Public Access Block của bucket `project3-app-697020387061`.
 3. Checkov trên `main` vẫn xanh vì code không đổi.
 4. Chạy lại Prowler: `s3_bucket_level_public_access_block` chuyển sang FAIL.
 5. `terraform plan` báo sẽ tạo lại Public Access Block. `terraform apply` khôi phục, chạy lại Prowler thấy PASS.

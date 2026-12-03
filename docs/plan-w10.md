@@ -33,11 +33,11 @@ Lần quét đầu không có bản trước, nên `diff.baseline = true` và kh
 ## Xem lịch sử
 
 ```bash
-aws s3 ls s3://project3-reports-434481793703/prowler/ --recursive --profile sonplt
+aws s3 ls s3://project3-reports-697020387061/prowler/ --recursive --profile plts
 ```
 
 ```bash
-aws s3 cp s3://project3-reports-434481793703/latest/summary.json - --profile sonplt
+aws s3 cp s3://project3-reports-697020387061/latest/summary.json - --profile plts
 ```
 
 ## Giới hạn
