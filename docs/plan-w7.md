@@ -18,7 +18,7 @@ Lấy ARN role Deploy:
 
 ```powershell
 terraform output -raw deploy_role_arn
-# vd: arn:aws:iam::434481793703:role/project3-github-deploy
+# vd: arn:aws:iam::697020387061:role/project3-github-deploy
 ```
 
 Trust policy đã khóa:
