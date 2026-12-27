@@ -1,7 +1,9 @@
-# CI Terraform — W8 (Checkov gate + apply thủ công).
+# CI Terraform — Checkov gate + auto-apply an toàn khi merge vào main.
 # - checkov: quét IaC trên MỌI push/PR, HIGH/CRITICAL -> job đỏ (shift-left gate), SARIF lên tab Security.
-# - plan: chỉ chạy trên PR / push main, và CHỈ khi checkov xanh.
-# - apply: CHỈ chạy khi bấm thủ công (Actions -> Run workflow), gõ "apply", và checkov xanh.
+# - plan: chạy trên PR để xem trước thay đổi trước khi bấm Merge, CHỈ khi checkov xanh.
+# - apply:
+#     * Tự động chạy khi merge/push vào main (sau khi checkov xanh); CHẶN nếu plan có destroy/replace.
+#     * Chạy thủ công (Actions -> Run workflow -> gõ "apply") để xác nhận kể cả khi có destroy/replace.
 # - prowler: quét CSPM sau khi apply xong (W9, xem cspm-prowler.yml).
 # - checkov-report: lưu kết quả Checkov của main lên bucket reports (W10).
 # - notify-failure: báo Slack khi pipeline trên main lỗi (W11).
@@ -108,11 +110,11 @@ jobs:
           aws s3 cp results_json.json "s3://${bucket}/checkov/$(date -u +%F)/${GITHUB_SHA::7}-${GITHUB_RUN_ID}/results_json.json" --only-show-errors
           aws s3 cp results_json.json "s3://${bucket}/checkov/latest/results_json.json" --only-show-errors
 
-  # Chạy trên PR và push main — chỉ xem trước, an toàn. Chờ checkov xanh.
+  # Chạy trên PR — xem trước thay đổi trước khi bấm Merge. Chờ checkov xanh.
   plan:
     name: validate + plan
     needs: checkov
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -143,12 +145,19 @@ jobs:
         working-directory: ${{ env.WORKDIR }}
         run: terraform plan -input=false -no-color
 
-  # Chỉ chạy khi bấm "Run workflow" thủ công VÀ gõ đúng "apply".
+  # Tự động apply khi merge vào main (chặn nếu plan có destroy/replace),
+  # hoặc chạy thủ công qua workflow_dispatch với confirm = "apply" (cho phép cả destroy/replace).
   apply:
-    name: apply (manual)
+    name: apply
     needs: checkov
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.confirm == 'apply'
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm == 'apply')
     runs-on: ubuntu-latest
+    # Không cho hai lần apply chạy đè nhau lên cùng state S3.
+    concurrency:
+      group: terraform-apply-dev
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -163,18 +172,47 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: terraform fmt (check)
+        run: terraform fmt -check -recursive
+
       - name: terraform init
         working-directory: ${{ env.WORKDIR }}
         run: terraform init -input=false
 
+      - name: terraform validate
+        working-directory: ${{ env.WORKDIR }}
+        run: terraform validate
+
+      - name: terraform plan
+        working-directory: ${{ env.WORKDIR }}
+        run: terraform plan -input=false -no-color -out=tfplan
+
+      - name: Kiểm tra an toàn plan (chặn destroy/replace khi auto-apply)
+        working-directory: ${{ env.WORKDIR }}
+        run: |
+          terraform show -json tfplan > tfplan.json
+          args=(tfplan.json)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            args+=(--allow-destroy)
+          fi
+          python "${GITHUB_WORKSPACE}/.github/scripts/plan_guard.py" "${args[@]}"
+
       - name: terraform apply
         working-directory: ${{ env.WORKDIR }}
-        run: terraform apply -input=false -auto-approve
+        run: terraform apply -input=false -no-color tfplan
 
   # W9: quét CSPM ngay sau mỗi lần apply thành công.
+  # Chờ checkov-report (nếu chạy trên push main) để Prowler gộp đúng bản Checkov mới nhất.
   prowler:
     name: prowler sau apply
-    needs: apply
+    needs: [apply, checkov-report]
+    if: >-
+      ${{ !cancelled() && needs.apply.result == 'success' &&
+      (needs.checkov-report.result == 'success' || needs.checkov-report.result == 'skipped') }}
     uses: ./.github/workflows/cspm-prowler.yml
     # Cần SLACK_WEBHOOK_URL cho cảnh báo (W11).
     secrets: inherit
