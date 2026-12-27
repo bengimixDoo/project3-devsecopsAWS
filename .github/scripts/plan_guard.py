@@ -50,8 +50,10 @@ def write_summary(creates, updates, replaces, deletes, allow_destroy):
         ]
         for action, addr in destructive_rows:
             lines.append(f"| `{action}` | `{addr}` |")
-    else:
+    elif creates or updates:
         lines.append("Không có thao tác xóa/thay thế tài nguyên — đủ điều kiện auto-apply.")
+    else:
+        lines.append("Hạ tầng AWS không có thay đổi nào (0 thêm/sửa/xóa) — bỏ qua bước terraform apply.")
 
     summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_file:
@@ -85,11 +87,17 @@ def main():
         return 1
 
     creates, updates, replaces, deletes = classify_changes(plan)
+    has_changes = bool(creates or updates or replaces or deletes)
     write_summary(creates, updates, replaces, deletes, args.allow_destroy)
+
+    output_file = os.environ.get("GITHUB_OUTPUT")
+    if output_file:
+        with open(output_file, "a", encoding="utf-8") as f:
+            f.write(f"has_changes={'true' if has_changes else 'false'}\n")
 
     print(
         f"Plan guard: create={len(creates)} update={len(updates)} "
-        f"replace={len(replaces)} delete={len(deletes)}"
+        f"replace={len(replaces)} delete={len(deletes)} has_changes={has_changes}"
     )
 
     destructive_count = len(replaces) + len(deletes)
