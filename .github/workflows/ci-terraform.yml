@@ -2,7 +2,9 @@
 # - checkov: quét IaC trên MỌI push/PR, HIGH/CRITICAL -> job đỏ (shift-left gate), SARIF lên tab Security.
 # - plan: chạy trên PR để xem trước thay đổi trước khi bấm Merge, CHỈ khi checkov xanh.
 # - apply:
-#     * Tự động chạy khi merge/push vào main (sau khi checkov xanh); CHẶN nếu plan có destroy/replace.
+#     * Tự động chạy khi merge/push vào main CÓ thay đổi hạ tầng thực tế trong modules/ hoặc envs/
+#       (sau khi checkov xanh); bỏ qua nếu chỉ sửa code thường/CI hoặc plan có 0 thay đổi;
+#       CHẶN nếu plan có destroy/replace.
 #     * Chạy thủ công (Actions -> Run workflow -> gõ "apply") để xác nhận kể cả khi có destroy/replace.
 # - prowler: quét CSPM sau khi apply xong (W9, xem cspm-prowler.yml).
 # - checkov-report: lưu kết quả Checkov của main lên bucket reports (W10).
@@ -145,8 +147,8 @@ jobs:
         working-directory: ${{ env.WORKDIR }}
         run: terraform plan -input=false -no-color
 
-  # Tự động apply khi merge vào main (chặn nếu plan có destroy/replace),
-  # hoặc chạy thủ công qua workflow_dispatch với confirm = "apply" (cho phép cả destroy/replace).
+  # Tự động apply khi merge vào main CÓ thay đổi hạ tầng thực tế trong modules/ hoặc envs/
+  # (chặn nếu plan có destroy/replace), hoặc chạy thủ công qua workflow_dispatch với confirm = "apply".
   apply:
     name: apply
     needs: checkov
@@ -154,44 +156,80 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm == 'apply')
     runs-on: ubuntu-latest
+    outputs:
+      applied: ${{ steps.tf_apply.outcome == 'success' }}
     # Không cho hai lần apply chạy đè nhau lên cùng state S3.
     concurrency:
       group: terraform-apply-dev
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Kiểm tra thay đổi hạ tầng (modules/envs)
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          before="${{ github.event.before }}"
+          if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            changed_files=$(git diff --name-only "$before" "$GITHUB_SHA" -- modules/ envs/)
+          else
+            changed_files=$(git diff --name-only HEAD~1 HEAD -- modules/ envs/ 2>/dev/null || echo "fallback")
+          fi
+          if [ -n "$changed_files" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Phát hiện thay đổi hạ tầng:"
+            echo "$changed_files"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Không có thay đổi trong modules/ hoặc envs/ — bỏ qua terraform apply và prowler." >> "$GITHUB_STEP_SUMMARY"
+            echo "Không có thay đổi trong modules/ hoặc envs/ — bỏ qua terraform apply."
+          fi
 
       - name: Configure AWS credentials (OIDC)
+        if: steps.changes.outputs.changed == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ env.DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - uses: hashicorp/setup-terraform@v3
+        if: steps.changes.outputs.changed == 'true'
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
       - uses: actions/setup-python@v5
+        if: steps.changes.outputs.changed == 'true'
         with:
           python-version: "3.12"
 
       - name: terraform fmt (check)
+        if: steps.changes.outputs.changed == 'true'
         run: terraform fmt -check -recursive
 
       - name: terraform init
+        if: steps.changes.outputs.changed == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: terraform init -input=false
 
       - name: terraform validate
+        if: steps.changes.outputs.changed == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: terraform validate
 
       - name: terraform plan
+        if: steps.changes.outputs.changed == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: terraform plan -input=false -no-color -out=tfplan
 
       - name: Kiểm tra an toàn plan (chặn destroy/replace khi auto-apply)
+        id: guard
+        if: steps.changes.outputs.changed == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: |
           terraform show -json tfplan > tfplan.json
@@ -202,16 +240,18 @@ jobs:
           python "${GITHUB_WORKSPACE}/.github/scripts/plan_guard.py" "${args[@]}"
 
       - name: terraform apply
+        id: tf_apply
+        if: steps.changes.outputs.changed == 'true' && steps.guard.outputs.has_changes == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: terraform apply -input=false -no-color tfplan
 
-  # W9: quét CSPM ngay sau mỗi lần apply thành công.
+  # W9: quét CSPM ngay sau mỗi lần apply thành công (chỉ khi thực sự có apply).
   # Chờ checkov-report (nếu chạy trên push main) để Prowler gộp đúng bản Checkov mới nhất.
   prowler:
     name: prowler sau apply
     needs: [apply, checkov-report]
     if: >-
-      ${{ !cancelled() && needs.apply.result == 'success' &&
+      ${{ !cancelled() && needs.apply.result == 'success' && needs.apply.outputs.applied == 'true' &&
       (needs.checkov-report.result == 'success' || needs.checkov-report.result == 'skipped') }}
     uses: ./.github/workflows/cspm-prowler.yml
     # Cần SLACK_WEBHOOK_URL cho cảnh báo (W11).
