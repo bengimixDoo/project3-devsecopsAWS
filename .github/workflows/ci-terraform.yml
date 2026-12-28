@@ -19,7 +19,7 @@ on:
   # Việc bỏ qua nhanh khi không đổi hạ tầng do job detect-changes xử lý (job bị skip vẫn pass ruleset).
   pull_request:
   push:
-    branches: ["**"]
+    branches: ["main"]
     paths:
       - "modules/**"
       - "envs/**"
