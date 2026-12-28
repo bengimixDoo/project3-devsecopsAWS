@@ -1,5 +1,5 @@
 # CSPM runtime — W9: Prowler đối chiếu cấu hình AWS thật với CIS AWS Foundations Benchmark.
-# - Chạy theo lịch, bấm thủ công, hoặc được ci-terraform.yml gọi sau mỗi lần apply.
+# - Chạy theo lịch hàng tuần, bấm thủ công, hoặc được ci-terraform.yml gọi ở lần apply hệ thống đầu tiên (chưa có baseline).
 # - Chỉ đọc: dùng role cspm-readonly qua OIDC, tách khỏi role Deploy. Trust chỉ cho nhánh main.
 # - Finding KHÔNG làm job đỏ: lỗi cấu hình là kết quả để báo cáo, không phải lỗi pipeline.
 #   Job chỉ đỏ khi quét hỏng hoặc không ra kết quả.
@@ -26,6 +26,7 @@ jobs:
     concurrency: cspm-prowler
     env:
       PROWLER_VERSION: "5.47.0"
+      PROWLER_VENV: "/tmp/prowler-venv"
       COMPLIANCE: cis_7.0_aws
       AWS_REGION: ap-southeast-1
     steps:
@@ -37,16 +38,28 @@ jobs:
           role-to-assume: ${{ vars.AWS_CSPM_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - uses: actions/setup-python@v5
+      - id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - name: Cache môi trường Prowler
+        id: prowler-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PROWLER_VENV }}
+          key: prowler-venv-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup-python.outputs.python-version }}-${{ env.PROWLER_VERSION }}
+
       - name: Cài Prowler
-        run: pip install "prowler==${PROWLER_VERSION}"
+        if: steps.prowler-cache.outputs.cache-hit != 'true'
+        run: |
+          pip install --no-cache-dir uv
+          uv venv --python "$(command -v python)" "${PROWLER_VENV}"
+          uv pip install --no-cache --python "${PROWLER_VENV}/bin/python" "prowler==${PROWLER_VERSION}"
 
       - name: Quét CIS
         run: |
-          prowler aws \
+          "${PROWLER_VENV}/bin/prowler" aws \
             --compliance "${COMPLIANCE}" \
             --region "${AWS_REGION}" \
             --output-formats json-ocsf html csv \

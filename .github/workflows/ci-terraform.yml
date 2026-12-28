@@ -6,7 +6,8 @@
 #       (sau khi checkov xanh); bỏ qua nếu chỉ sửa code thường/CI hoặc plan có 0 thay đổi;
 #       CHẶN nếu plan có destroy/replace.
 #     * Chạy thủ công (Actions -> Run workflow -> gõ "apply") để xác nhận kể cả khi có destroy/replace.
-# - prowler: quét CSPM sau khi apply xong (W9, xem cspm-prowler.yml).
+# - prowler: chỉ tự động quét CSPM ở lần apply hệ thống đầu tiên (khi chưa có baseline
+#            latest/summary.json trên S3); các lần sau quét theo lịch hàng tuần hoặc bấm chạy tay.
 # - checkov-report: lưu kết quả Checkov của main lên bucket reports (W10).
 # - notify-failure: báo Slack khi pipeline trên main lỗi (W11).
 # Xác thực AWS qua GitHub OIDC (KHÔNG dùng access key tĩnh).
@@ -158,6 +159,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       applied: ${{ steps.tf_apply.outcome == 'success' }}
+      first_apply: ${{ steps.baseline.outputs.first_run == 'true' }}
     # Không cho hai lần apply chạy đè nhau lên cùng state S3.
     concurrency:
       group: terraform-apply-dev
@@ -245,13 +247,31 @@ jobs:
         working-directory: ${{ env.WORKDIR }}
         run: terraform apply -input=false -no-color tfplan
 
-  # W9: quét CSPM ngay sau mỗi lần apply thành công (chỉ khi thực sự có apply).
-  # Chờ checkov-report (nếu chạy trên push main) để Prowler gộp đúng bản Checkov mới nhất.
+      - name: Kiểm tra đã có baseline Prowler chưa
+        id: baseline
+        if: steps.tf_apply.outcome == 'success'
+        run: |
+          account=$(aws sts get-caller-identity --query Account --output text)
+          bucket="project3-reports-${account}"
+          if aws s3api head-object --bucket "${bucket}" --key "latest/summary.json" >/dev/null 2>&1; then
+            echo "first_run=false" >> "$GITHUB_OUTPUT"
+            echo "Đã có baseline Prowler (s3://${bucket}/latest/summary.json) — bỏ qua quét tự động sau apply." >> "$GITHUB_STEP_SUMMARY"
+            echo "Đã có baseline Prowler — bỏ qua quét tự động."
+          else
+            echo "first_run=true" >> "$GITHUB_OUTPUT"
+            echo "Chưa có baseline Prowler (lần apply hệ thống đầu tiên) — sẽ chạy Prowler tạo mốc đầu." >> "$GITHUB_STEP_SUMMARY"
+            echo "Chưa có baseline Prowler — sẽ chạy Prowler tạo mốc đầu."
+          fi
+
+  # W9: chỉ tự động quét CSPM ở lần apply hệ thống đầu tiên (khi chưa có baseline trên S3).
+  # Các lần apply tiếp theo không tự chạy Prowler — dùng lịch hàng tuần hoặc workflow_dispatch.
   prowler:
-    name: prowler sau apply
+    name: prowler sau apply đầu tiên
     needs: [apply, checkov-report]
     if: >-
-      ${{ !cancelled() && needs.apply.result == 'success' && needs.apply.outputs.applied == 'true' &&
+      ${{ !cancelled() && needs.apply.result == 'success' &&
+      needs.apply.outputs.applied == 'true' &&
+      needs.apply.outputs.first_apply == 'true' &&
       (needs.checkov-report.result == 'success' || needs.checkov-report.result == 'skipped') }}
     uses: ./.github/workflows/cspm-prowler.yml
     # Cần SLACK_WEBHOOK_URL cho cảnh báo (W11).
