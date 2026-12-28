@@ -1,5 +1,5 @@
 # CSPM runtime — W9: Prowler đối chiếu cấu hình AWS thật với CIS AWS Foundations Benchmark.
-# - Chạy theo lịch hàng tuần, bấm thủ công, hoặc được ci-terraform.yml gọi ở lần apply hệ thống đầu tiên (chưa có baseline).
+# - Chạy theo lịch mỗi 6 giờ (phát hiện drift làm tay trên Console), bấm thủ công, hoặc tự động sau mỗi lần apply.
 # - Chỉ đọc: dùng role cspm-readonly qua OIDC, tách khỏi role Deploy. Trust chỉ cho nhánh main.
 # - Finding KHÔNG làm job đỏ: lỗi cấu hình là kết quả để báo cáo, không phải lỗi pipeline.
 #   Job chỉ đỏ khi quét hỏng hoặc không ra kết quả.
@@ -10,7 +10,7 @@ name: cspm-prowler
 
 on:
   schedule:
-    - cron: "0 20 * * 0" # 03:00 thứ Hai, giờ Việt Nam
+    - cron: "0 */6 * * *" # Mỗi 6 giờ (01:00, 07:00, 13:00, 19:00 giờ Việt Nam)
   workflow_dispatch:
   workflow_call:
 
