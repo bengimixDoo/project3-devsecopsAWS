@@ -1,10 +1,11 @@
 # CI Terraform — Checkov gate + auto-apply an toàn khi merge vào main.
-# - checkov: quét IaC trên MỌI push/PR, HIGH/CRITICAL -> job đỏ (shift-left gate), SARIF lên tab Security.
-# - plan: chạy trên PR để xem trước thay đổi trước khi bấm Merge, CHỈ khi checkov xanh.
+# - detect-changes: kiểm tra nhanh xem có đổi hạ tầng (modules/, envs/) hay cấu hình Checkov không.
+#                   Nếu chỉ sửa docs/CI/scripts thì bỏ qua checkov và plan/apply (PR xanh trong vài giây).
+# - checkov: quét IaC khi có thay đổi hạ tầng hoặc cấu hình Checkov, HIGH/CRITICAL -> job đỏ, SARIF lên tab Security.
+# - plan: chạy trên PR khi có thay đổi trong modules/ hoặc envs/ và checkov xanh.
 # - apply:
 #     * Tự động chạy khi merge/push vào main CÓ thay đổi hạ tầng thực tế trong modules/ hoặc envs/
-#       (sau khi checkov xanh); bỏ qua nếu chỉ sửa code thường/CI hoặc plan có 0 thay đổi;
-#       CHẶN nếu plan có destroy/replace.
+#       (sau khi checkov xanh); CHẶN nếu plan có destroy/replace.
 #     * Chạy thủ công (Actions -> Run workflow -> gõ "apply") để xác nhận kể cả khi có destroy/replace.
 # - prowler: quét CSPM tự động ngay sau mỗi lần apply thành công (W9, xem cspm-prowler.yml).
 # - checkov-report: lưu kết quả Checkov của main lên bucket reports (W10).
@@ -14,8 +15,8 @@
 name: ci-terraform
 
 on:
-  # Không lọc paths: checkov là status check bắt buộc của main, nếu PR chỉ sửa docs mà
-  # workflow không chạy thì PR kẹt ở "Expected — Waiting for status".
+  # Không lọc paths ở pull_request: ruleset Block merge yêu cầu status check từ workflow này.
+  # Việc bỏ qua nhanh khi không đổi hạ tầng do job detect-changes xử lý (job bị skip vẫn pass ruleset).
   pull_request:
   push:
     branches: ["**"]
@@ -23,7 +24,9 @@ on:
       - "modules/**"
       - "envs/**"
       - ".checkov.yaml"
-      - ".github/**"
+      - ".github/checkov-policies/**"
+      - ".github/checkov-severity.json"
+      - ".github/scripts/checkov_gate.py"
   workflow_dispatch:
     inputs:
       confirm:
@@ -44,9 +47,68 @@ env:
   DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
 
 jobs:
-  # W8: gate bảo mật shift-left. Không cần AWS credentials -- chỉ quét code.
+  # Kiểm tra phạm vi thay đổi trước khi kéo Docker image Checkov hay khởi tạo Terraform.
+  detect-changes:
+    name: detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      infra: ${{ steps.filter.outputs.infra }}
+      checkov: ${{ steps.filter.outputs.checkov }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Phân loại file thay đổi
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "infra=true" >> "$GITHUB_OUTPUT"
+            echo "checkov=true" >> "$GITHUB_OUTPUT"
+            echo "Chạy thủ công (workflow_dispatch) — bật đầy đủ checkov và apply." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+            if git cat-file -e "${base}^{commit}" 2>/dev/null && git cat-file -e "${head}^{commit}" 2>/dev/null; then
+              changed=$(git diff --name-only "${base}...${head}")
+            else
+              changed=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "modules/fallback")
+            fi
+          else
+            before="${{ github.event.before }}"
+            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              changed=$(git diff --name-only "$before" "$GITHUB_SHA")
+            else
+              changed=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "modules/fallback")
+            fi
+          fi
+
+          infra=false
+          checkov=false
+          if printf '%s\n' "$changed" | grep -qE '^(modules|envs)/'; then
+            infra=true
+            checkov=true
+          elif printf '%s\n' "$changed" | grep -qE '^(\.checkov\.yaml|\.github/checkov-policies/.*|\.github/checkov-severity\.json|\.github/scripts/checkov_gate\.py)$'; then
+            checkov=true
+          fi
+
+          echo "infra=${infra}" >> "$GITHUB_OUTPUT"
+          echo "checkov=${checkov}" >> "$GITHUB_OUTPUT"
+          echo "Changed files:"
+          printf '%s\n' "$changed"
+          echo "Result: infra=${infra}, checkov=${checkov}"
+          if [ "$checkov" = "false" ]; then
+            echo "Không có thay đổi hạ tầng (modules/, envs/) hay cấu hình Checkov — bỏ qua checkov và plan/apply." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # W8: gate bảo mật shift-left. Chỉ chạy khi có thay đổi hạ tầng hoặc cấu hình Checkov.
   checkov:
     name: checkov (security gate)
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.checkov == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -92,8 +154,8 @@ jobs:
   # Dùng role CSPM (chỉ ghi được bucket reports), không dùng role Deploy.
   checkov-report:
     name: lưu kết quả checkov
-    needs: checkov
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [detect-changes, checkov]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-changes.outputs.checkov == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -112,11 +174,11 @@ jobs:
           aws s3 cp results_json.json "s3://${bucket}/checkov/$(date -u +%F)/${GITHUB_SHA::7}-${GITHUB_RUN_ID}/results_json.json" --only-show-errors
           aws s3 cp results_json.json "s3://${bucket}/checkov/latest/results_json.json" --only-show-errors
 
-  # Chạy trên PR — xem trước thay đổi trước khi bấm Merge. Chờ checkov xanh.
+  # Chạy trên PR — xem trước thay đổi trước khi bấm Merge. Chỉ chạy khi có đổi modules/ hoặc envs/ và checkov xanh.
   plan:
     name: validate + plan
-    needs: checkov
-    if: github.event_name == 'pull_request'
+    needs: [detect-changes, checkov]
+    if: ${{ github.event_name == 'pull_request' && needs.detect-changes.outputs.infra == 'true' && needs.checkov.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -151,10 +213,12 @@ jobs:
   # (chặn nếu plan có destroy/replace), hoặc chạy thủ công qua workflow_dispatch với confirm = "apply".
   apply:
     name: apply
-    needs: checkov
+    needs: [detect-changes, checkov]
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm == 'apply')
+      ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm == 'apply')) &&
+      needs.detect-changes.outputs.infra == 'true' &&
+      needs.checkov.result == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       applied: ${{ steps.tf_apply.outcome == 'success' }}
@@ -164,72 +228,39 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Kiểm tra thay đổi hạ tầng (modules/envs)
-        id: changes
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          before="${{ github.event.before }}"
-          if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${before}^{commit}" 2>/dev/null; then
-            changed_files=$(git diff --name-only "$before" "$GITHUB_SHA" -- modules/ envs/)
-          else
-            changed_files=$(git diff --name-only HEAD~1 HEAD -- modules/ envs/ 2>/dev/null || echo "fallback")
-          fi
-          if [ -n "$changed_files" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Phát hiện thay đổi hạ tầng:"
-            echo "$changed_files"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Không có thay đổi trong modules/ hoặc envs/ — bỏ qua terraform apply và prowler." >> "$GITHUB_STEP_SUMMARY"
-            echo "Không có thay đổi trong modules/ hoặc envs/ — bỏ qua terraform apply."
-          fi
 
       - name: Configure AWS credentials (OIDC)
-        if: steps.changes.outputs.changed == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ env.DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - uses: hashicorp/setup-terraform@v3
-        if: steps.changes.outputs.changed == 'true'
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
       - uses: actions/setup-python@v5
-        if: steps.changes.outputs.changed == 'true'
         with:
           python-version: "3.12"
 
       - name: terraform fmt (check)
-        if: steps.changes.outputs.changed == 'true'
         run: terraform fmt -check -recursive
 
       - name: terraform init
-        if: steps.changes.outputs.changed == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: terraform init -input=false
 
       - name: terraform validate
-        if: steps.changes.outputs.changed == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: terraform validate
 
       - name: terraform plan
-        if: steps.changes.outputs.changed == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: terraform plan -input=false -no-color -out=tfplan
 
       - name: Kiểm tra an toàn plan (chặn destroy/replace khi auto-apply)
         id: guard
-        if: steps.changes.outputs.changed == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: |
           terraform show -json tfplan > tfplan.json
@@ -241,7 +272,7 @@ jobs:
 
       - name: terraform apply
         id: tf_apply
-        if: steps.changes.outputs.changed == 'true' && steps.guard.outputs.has_changes == 'true'
+        if: steps.guard.outputs.has_changes == 'true'
         working-directory: ${{ env.WORKDIR }}
         run: terraform apply -input=false -no-color tfplan
 
@@ -264,7 +295,7 @@ jobs:
   # Không gồm job prowler: cspm-prowler.yml tự báo lỗi của nó.
   notify-failure:
     name: báo pipeline lỗi
-    needs: [checkov, checkov-report, plan, apply]
+    needs: [detect-changes, checkov, checkov-report, plan, apply]
     if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     steps:
