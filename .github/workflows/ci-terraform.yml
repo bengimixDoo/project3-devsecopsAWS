@@ -171,6 +171,10 @@ jobs:
       - name: Lưu lên S3
         run: |
           bucket="project3-reports-$(aws sts get-caller-identity --query Account --output text)"
+          if ! aws s3api head-bucket --bucket "${bucket}" >/dev/null 2>&1; then
+            echo "Bucket báo cáo ${bucket} chưa tồn tại hoặc đã bị xóa — bỏ qua tải Checkov lên S3."
+            exit 0
+          fi
           aws s3 cp results_json.json "s3://${bucket}/checkov/$(date -u +%F)/${GITHUB_SHA::7}-${GITHUB_RUN_ID}/results_json.json" --only-show-errors
           aws s3 cp results_json.json "s3://${bucket}/checkov/latest/results_json.json" --only-show-errors
 
@@ -222,6 +226,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       applied: ${{ steps.tf_apply.outcome == 'success' }}
+      reports_bucket_exists: ${{ steps.check_reports.outputs.exists == 'true' }}
     # Không cho hai lần apply chạy đè nhau lên cùng state S3.
     concurrency:
       group: terraform-apply-dev
@@ -276,13 +281,26 @@ jobs:
         working-directory: ${{ env.WORKDIR }}
         run: terraform apply -input=false -no-color tfplan
 
-  # W9: quét CSPM ngay sau mỗi lần apply thành công (chỉ khi thực sự có apply).
+      - name: Kiểm tra bucket báo cáo còn tồn tại
+        id: check_reports
+        if: steps.tf_apply.outcome == 'success'
+        run: |
+          bucket="project3-reports-$(aws sts get-caller-identity --query Account --output text)"
+          if aws s3api head-bucket --bucket "${bucket}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Bucket báo cáo ${bucket} không tồn tại — bỏ qua chạy Prowler sau apply." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # W9: quét CSPM ngay sau mỗi lần apply thành công (chỉ khi thực sự có apply và bucket reports còn tồn tại).
   # Chờ checkov-report (nếu chạy trên push main) để Prowler gộp đúng bản Checkov mới nhất.
   prowler:
     name: prowler sau apply
     needs: [apply, checkov-report]
     if: >-
       ${{ !cancelled() && needs.apply.result == 'success' && needs.apply.outputs.applied == 'true' &&
+      needs.apply.outputs.reports_bucket_exists == 'true' &&
       (needs.checkov-report.result == 'success' || needs.checkov-report.result == 'skipped') }}
     uses: ./.github/workflows/cspm-prowler.yml
     # Cần SLACK_WEBHOOK_URL cho cảnh báo (W11).
