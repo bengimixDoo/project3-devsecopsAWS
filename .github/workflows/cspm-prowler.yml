@@ -74,11 +74,19 @@ jobs:
       - name: Xác định bucket báo cáo
         run: |
           account=$(aws sts get-caller-identity --query Account --output text)
-          echo "REPORTS_BUCKET=project3-reports-${account}" >> "$GITHUB_ENV"
+          bucket="project3-reports-${account}"
+          echo "REPORTS_BUCKET=${bucket}" >> "$GITHUB_ENV"
           echo "REPORT_PREFIX=prowler/$(date -u +%F)/${GITHUB_SHA::7}-${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+          if aws s3api head-bucket --bucket "${bucket}" >/dev/null 2>&1; then
+            echo "HAS_REPORTS_BUCKET=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_REPORTS_BUCKET=false" >> "$GITHUB_ENV"
+            echo "Bucket báo cáo ${bucket} không tồn tại — chỉ lưu báo cáo dạng GitHub artifact." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # Chưa có thì là lần đầu: summary.json được đánh dấu là mốc, không cảnh báo.
       - name: Lấy kết quả lần trước và Checkov mới nhất
+        if: env.HAS_REPORTS_BUCKET == 'true'
         run: |
           aws s3 cp "s3://${REPORTS_BUCKET}/latest/summary.json" previous.json || echo "Chưa có summary lần trước"
           aws s3 cp "s3://${REPORTS_BUCKET}/checkov/latest/results_json.json" checkov.json || echo "Chưa có kết quả Checkov"
@@ -92,6 +100,7 @@ jobs:
 
       # latest/summary.json chỉ được thay sau khi lưu đủ bản lịch sử.
       - name: Lưu lên S3
+        if: env.HAS_REPORTS_BUCKET == 'true'
         run: |
           aws s3 cp reports/ "s3://${REPORTS_BUCKET}/${REPORT_PREFIX}/" --recursive --only-show-errors
           aws s3 cp reports/summary.json "s3://${REPORTS_BUCKET}/latest/summary.json" --only-show-errors
